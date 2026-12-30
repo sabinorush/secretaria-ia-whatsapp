@@ -1,0 +1,2 @@
+ALTER TABLE "documentos_conhecimento" ADD COLUMN "embedding_hash" text;--> statement-breakpoint
+CREATE INDEX "documentos_embedding_hnsw_idx" ON "documentos_conhecimento" USING hnsw ("embedding" vector_cosine_ops);

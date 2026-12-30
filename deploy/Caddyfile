@@ -1,0 +1,61 @@
+# Caddy: HTTPS automático e proxy reverso.
+# DOMINIO: padrão sslip.io (ex.: 203-0-113-10.sslip.io, resolve para o IP e permite certificado Let's Encrypt real).
+# Para um domínio próprio, basta trocar DOMINIO no .env (e apontar o DNS para o IP).
+{
+	# E-mail do ACME (opcional): o subir.sh grava deploy/conf.d/acme-email.caddy se ACME_EMAIL estiver no .env.
+	# Sem arquivos no glob, o import não faz nada.
+	import /etc/caddy/conf.d/acme-email*.caddy
+	servers {
+		timeouts {
+			# Só encerra conexões ociosas; o SSE do painel envia um ping a cada 25 s, então nunca fica ocioso.
+			idle 5m
+		}
+	}
+}
+
+{$DOMINIO} {
+	header {
+		# HSTS e remoção do Server sempre no Caddy
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+		# Cabeçalhos básicos só se a aplicação não enviou o seu (o painel manda CSP completa);
+		# valem para o webhook da API e para os 404 do próprio Caddy.
+		?X-Content-Type-Options "nosniff"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		?X-Frame-Options "DENY"
+		?Content-Security-Policy "frame-ancestors 'none'"
+	}
+
+	# Nunca expor a API interna (o agente fala com ela pela rede do Compose).
+	@interno path /internal /internal/* /api/internal /api/internal/*
+	handle @interno {
+		respond "Não encontrado" 404
+	}
+
+	# Webhook da Meta: corpo bruto intacto (a assinatura HMAC depende dele).
+	@webhook path /webhook /webhook/*
+	handle @webhook {
+		request_body {
+			max_size 2MB
+		}
+		reverse_proxy api:3000
+	}
+
+	# SSE do painel: sem buffer e sem compressão.
+	@sse path /api/painel/eventos
+	handle @sse {
+		reverse_proxy painel:3001 {
+			flush_interval -1
+			transport http {
+				response_header_timeout 0
+				read_timeout 0
+			}
+		}
+	}
+
+	# Todo o resto vai para o painel (que repassa /api/* à API pelo proxy dele).
+	handle {
+		encode zstd gzip
+		reverse_proxy painel:3001
+	}
+}

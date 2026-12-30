@@ -1,0 +1,174 @@
+# Infra local: `docker compose up -d postgres redis`
+# Aplicação em container: `docker compose --profile app up -d --build` (migrate -> seed -> indexar -> api -> agent)
+name: clinica-case
+
+# Build da imagem da API: o contexto é a raiz (lockfile e workspace ficam aqui)
+x-api-build: &api-build
+  context: .
+  dockerfile: api/Dockerfile
+
+# Mesmas variáveis obrigatórias do config.ts (migrate e seed também carregam a configuração)
+x-api-db-env: &api-db-env
+  REDIS_URL: redis://redis:6379
+  INTERNAL_TOKEN: ${INTERNAL_TOKEN}
+  GOOGLE_CALENDARIO_ID: ${GOOGLE_CALENDARIO_ID:-}
+  DATABASE_URL: postgres://${POSTGRES_USER:-clinica}:${POSTGRES_PASSWORD:-clinica_dev}@postgres:5432/${POSTGRES_DB:-clinica}
+
+x-embeddings-env: &embeddings-env
+  EMBEDDINGS_MODELO: ${EMBEDDINGS_MODELO:-Xenova/multilingual-e5-small}
+  EMBEDDINGS_DTYPE: ${EMBEDDINGS_DTYPE:-q8}
+  EMBEDDINGS_CACHE_DIR: /modelos
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-clinica}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-clinica_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-clinica}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-clinica} -d ${POSTGRES_DB:-clinica}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Migrações SQL (one-shot): roda e sai; a api só sobe depois de concluídas.
+  migrate:
+    profiles: ["app"]
+    build: *api-build
+    restart: "no"
+    command: ["node", "dist/db/migrar.js"]
+    environment: *api-db-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # Seed da Clínica Demo Sorriso (one-shot, idempotente). Também roda sozinho no profile "app";
+  # para repetir à mão: docker compose --profile app run --rm seed
+  seed:
+    profiles: ["app"]
+    build: *api-build
+    restart: "no"
+    command: ["node", "dist/db/seed.js"]
+    environment: *api-db-env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  # Indexação RAG (one-shot, idempotente): gera embeddings dos documentos pendentes e espelha os
+  # procedimentos. Baixa o modelo na primeira vez (cache no volume "modelos").
+  # Repetir à mão: docker compose --profile app run --rm indexar
+  indexar:
+    profiles: ["app"]
+    build: *api-build
+    restart: "no"
+    command: ["node", "dist/db/indexar.js"]
+    environment:
+      <<: [*api-db-env, *embeddings-env]
+    volumes:
+      - modelos:/modelos
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+
+  api:
+    profiles: ["app"]
+    build: *api-build
+    restart: unless-stopped
+    environment:
+      <<: [*api-db-env, *embeddings-env]
+      PORT: 3000
+      FILA_NOME: ${FILA_NOME:-conversas}
+      DEBOUNCE_MS: ${DEBOUNCE_MS:-3000}
+      TRAVA_TTL_MS: ${TRAVA_TTL_MS:-120000}
+      AGENDA_ANTECEDENCIA_MIN: ${AGENDA_ANTECEDENCIA_MIN:-120}
+      AGENDA_GRADE_MIN: ${AGENDA_GRADE_MIN:-30}
+      AGENDA_DIAS_BUSCA: ${AGENDA_DIAS_BUSCA:-14}
+      AGENDA_FILA_NOME: ${AGENDA_FILA_NOME:-agenda}
+      WHATSAPP_PROVIDER: ${WHATSAPP_PROVIDER:-simulador}
+      WHATSAPP_TOKEN: ${WHATSAPP_TOKEN:-}
+      WHATSAPP_PHONE_NUMBER_ID: ${WHATSAPP_PHONE_NUMBER_ID:-}
+      WHATSAPP_APP_SECRET: ${WHATSAPP_APP_SECRET:-}
+      WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN:-}
+      # Painel: segredo do cookie de sessão. Obrigatório em produção (o container usa NODE_ENV=production):
+      # sem ele a API recusa subir com uma mensagem clara.
+      SESSAO_SEGREDO: ${SESSAO_SEGREDO:-}
+      # Confirmação D-1 (agendador dentro da API) e indicadores
+      CONFIRMACAO_ATIVA: ${CONFIRMACAO_ATIVA:-true}
+      CONFIRMACAO_HORA: ${CONFIRMACAO_HORA:-18}
+      CONFIRMACAO_FILA_NOME: ${CONFIRMACAO_FILA_NOME:-confirmacoes}
+      WHATSAPP_TEMPLATE_CONFIRMACAO: ${WHATSAPP_TEMPLATE_CONFIRMACAO:-confirmacao_consulta}
+      WHATSAPP_TEMPLATE_IDIOMA: ${WHATSAPP_TEMPLATE_IDIOMA:-pt_BR}
+      RAG_SIMILARIDADE_MINIMA: ${RAG_SIMILARIDADE_MINIMA:-0}
+    ports:
+      - "${API_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+    volumes:
+      - modelos:/modelos
+    depends_on:
+      indexar:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  agent:
+    profiles: ["app"]
+    build: ./agent
+    restart: unless-stopped
+    environment:
+      REDIS_URL: redis://redis:6379
+      API_URL: http://api:3000
+      FILA_NOME: ${FILA_NOME:-conversas}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN}
+      CLAUDE_CODE_OAUTH_TOKEN: ${CLAUDE_CODE_OAUTH_TOKEN:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      AGENTE_MODELO: ${AGENTE_MODELO:-claude-haiku-5-5}
+    depends_on:
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+
+  # Painel da recepção (Next.js, saída standalone). Fala com a API pelo proxy interno /api/*.
+  painel:
+    profiles: ["app"]
+    build:
+      context: .
+      dockerfile: painel/Dockerfile
+    restart: unless-stopped
+    environment:
+      API_URL: http://api:3000
+      PORT: 3001
+    ports:
+      - "${PAINEL_PORT:-3001}:3001"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  modelos:
+  postgres_data:
+  redis_data:

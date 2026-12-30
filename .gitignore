@@ -1,0 +1,32 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+!.env.producao.example
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+.next/
+coverage/
+*.log
+.DS_Store
+.idea/
+.vscode/
+.cache/
+
+# Credenciais (nunca versionar)
+secrets/
+**/clinica-case-*.json
+**/*credenciais*.json
+**/google*.json
+**/service-account*.json
+**/*-key.json
+
+# Deploy
+backups/
+deploy/conf.d/acme-email.caddy
+*.tar
+*.sql.gz

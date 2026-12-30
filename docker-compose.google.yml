@@ -1,0 +1,10 @@
+# Habilita o espelho no Google Agenda nos containers:
+#   GOOGLE_CREDENCIAIS_HOST=C:/caminho/clinica-case.json \
+#   docker compose -f docker-compose.yml -f docker-compose.google.yml --profile app up -d
+# O arquivo da conta de servico e montado somente leitura; nunca entra na imagem nem no git.
+services:
+  api:
+    environment:
+      GOOGLE_CREDENCIAIS_ARQUIVO: /segredos/google.json
+    volumes:
+      - ${GOOGLE_CREDENCIAIS_HOST:?defina GOOGLE_CREDENCIAIS_HOST com o caminho do JSON}:/segredos/google.json:ro

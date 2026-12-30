@@ -1,0 +1,8 @@
+# Override opcional: espelho no Google Agenda. O deploy/subir.sh o inclui sozinho quando
+# GOOGLE_CREDENCIAIS_ARQUIVO_HOST está definido no .env. O JSON da conta de serviço é montado somente leitura.
+services:
+  api:
+    environment:
+      GOOGLE_CREDENCIAIS_ARQUIVO: /segredos/google.json
+    volumes:
+      - ${GOOGLE_CREDENCIAIS_ARQUIVO_HOST:?defina GOOGLE_CREDENCIAIS_ARQUIVO_HOST com o caminho do JSON na VPS}:/segredos/google.json:ro
